@@ -1,0 +1,42 @@
+name: entity-count-verifier
+
+services:
+  restate:
+    image: docker.restate.dev/restatedev/restate:1.8
+    ports:
+      - "8080:8080"
+      - "9070:9070"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9070/health"]
+      interval: 2s
+      retries: 30
+
+  service:
+    build: .
+    environment:
+      MOCK_DATA: /mockdata/counts.yaml
+    volumes:
+      - ./internal/mockdata:/mockdata:ro   # a directory, so editor saves show up live
+
+  # Live, read-only view built from Restate's admin SQL API: http://localhost:8090
+  dashboard:
+    build: .
+    entrypoint: ["/dashboard"]
+    environment:
+      RESTATE_ADMIN_URL: http://restate:9070
+    ports:
+      - "8090:8090"
+    depends_on:
+      restate:
+        condition: service_healthy
+
+  bootstrap:
+    image: curlimages/curl
+    depends_on:
+      restate:
+        condition: service_healthy
+      service:
+        condition: service_started
+    volumes:
+      - ./bootstrap.sh:/bootstrap.sh:ro
+    entrypoint: ["sh", "/bootstrap.sh"]

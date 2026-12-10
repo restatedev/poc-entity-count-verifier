@@ -1,0 +1,16 @@
+# Mock counts for the warehouse and the operational store, keyed by tenant, then entity type.
+# Read on every call and mounted into the container: edits apply on the next cron run.
+#
+#   count:  the operational store's count (the source of truth)
+#   offset: always added to the warehouse count (persistent drift)
+#   lag:    chance (0-1) that the warehouse comes up 1-5 short on a run (transient drift)
+
+tenant-a:
+  user:    {count: 12840}
+  role:    {count: 312}
+  account: {count: 40211, lag: 0.3}
+
+tenant-b:
+  user:    {count: 5120, offset: -3}
+  role:    {count: 88}
+  account: {count: 19034, lag: 0.6}
