@@ -5,6 +5,8 @@ import (
 
 	restate "github.com/restatedev/sdk-go"
 	"github.com/robfig/cron/v3"
+
+	"entity-count-verifier/internal/directory"
 )
 
 // Cron in Restate, following https://docs.restate.dev/guides/cron: one Virtual
@@ -33,13 +35,22 @@ var cronParser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | 
 type CronJob struct{}
 
 // Initiate creates the job. Unlike the guide it returns the existing job
-// instead of failing, so bootstrap can run on every boot.
+// instead of failing, so bootstrap can run on every boot. It registers the job
+// with Directory either way, so readers can find it through ingress.
 func (CronJob) Initiate(ctx restate.ObjectContext, req JobRequest) (*JobInfo, error) {
 	job, err := restate.Get[*JobInfo](ctx, jobState)
-	if err != nil || job != nil {
-		return job, err
+	if err != nil {
+		return nil, err
 	}
-	return scheduleNext(ctx, req)
+	if job == nil {
+		created, err := scheduleNext(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		job = created
+	}
+	directory.Register(ctx, "AddJob", restate.Key(ctx))
+	return job, nil
 }
 
 // Execute fires the target handler, then schedules the next run.
@@ -70,6 +81,7 @@ func (CronJob) Cancel(ctx restate.ObjectContext) error {
 	}
 	restate.CancelInvocation(ctx, job.NextExecutionID)
 	restate.ClearAll(ctx)
+	directory.Register(ctx, "RemoveJob", restate.Key(ctx))
 	return nil
 }
 

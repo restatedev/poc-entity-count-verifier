@@ -8,7 +8,7 @@
 <style>
   :root {
     --bg: #0f1115; --panel: #171a21; --panel2: #1d2129; --line: #2a2f3a; --text: #e6e8ee; --muted: #8d94a3; --faint: #5b6270;
-    --sync: #34b27b; --drift: #e5a823; --recon: #4a8fe7; --alert: #e5534b; --cycle: #9b7cf0; --retry: #f08a3c; --info: #6b7280;
+    --sync: #34b27b; --drift: #e5a823; --recon: #4a8fe7; --alert: #e5534b; --cycle: #9b7cf0; --info: #6b7280;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
@@ -59,9 +59,6 @@
   .legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
   .tip { position: fixed; pointer-events: none; background: #0b0d11; border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; font-size: 12px; max-width: 380px; z-index: 20; display: none; }
 
-  .retries { font-size: 12px; }
-  .retries .r { padding: 6px 0; border-bottom: 1px solid #20242d; }
-  .retries .r b { font-family: var(--mono); font-weight: 500; }
 
   .bottom { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; align-items: start; }
   .tenants { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; }
@@ -120,11 +117,6 @@
     <div class="legend" id="legend"></div>
   </section>
 
-  <section class="panel" id="retryPanel" style="display:none">
-    <h2>Restate retries in flight <span class="right muted">invocations in <code>backing-off</code>, retried durably by Restate</span></h2>
-    <div class="retries" id="retries"></div>
-  </section>
-
   <section class="bottom">
     <div class="panel">
       <h2>Tenants <span class="right muted">MonitorTenant + Remediation state · click to filter the feed</span></h2>
@@ -152,12 +144,11 @@ const KINDS = {
   reconcile: { label: "Reconcile",    color: "var(--recon)", lane: "Reconciliations" },
   alert:     { label: "Alert", color: "var(--alert)", lane: "Alerts" },
   resolved:  { label: "Back in sync", color: "var(--sync)",  lane: "Back in sync" },
-  retry:     { label: "Retry",        color: "var(--retry)", lane: "Restate retries" },
   tenant:    { label: "Tenant",       color: "var(--info)",  lane: null },
   info:      { label: "Info",         color: "var(--info)",  lane: null },
 };
-const LANES = ["Cron runs", "Mismatches", "Reconciliations", "Alerts", "Back in sync", "Restate retries"];
-const FILTERABLE = ["cron", "mismatch", "reconcile", "alert", "resolved", "retry", "tenant"];
+const LANES = ["Cron runs", "Mismatches", "Reconciliations", "Alerts", "Back in sync"];
+const FILTERABLE = ["cron", "mismatch", "reconcile", "alert", "resolved", "tenant"];
 
 let snap = null, samples = [], events = [], windowMin = 5, selected = null;
 const hidden = new Set();
@@ -170,7 +161,7 @@ const restart = (el, cls) => { el.classList.remove(cls); void el.offsetWidth; el
 const KPI_DEFS = [
   ["in_sync", "In sync", "var(--sync)"], ["drifting", "Drifting", "var(--drift)"], ["reconciling", "Reconciling", "var(--recon)"],
   ["alerted", "Alerted", "var(--alert)"], ["reconciles", "Reconciliations queued", "var(--recon)"],
-  ["alerts", "Alerts sent", "var(--alert)"], ["retrying", "Restate retries now", "var(--retry)"],
+  ["alerts", "Alerts sent", "var(--alert)"],
 ];
 function renderKPIs() {
   const el = $("kpis");
@@ -283,13 +274,6 @@ $("window").addEventListener("click", ev => {
 });
 addEventListener("resize", () => renderChart());
 
-// ---------- Retries ----------
-function renderRetries() {
-  const r = snap.retries || [];
-  $("retryPanel").style.display = r.length ? "" : "none";
-  $("retries").innerHTML = r.map(x => `<div class="r"><b>${esc(x.target)}</b> · step <code>${esc(x.step || "–")}</code> · attempt ${x.count}<br><span class="muted">${esc(x.failure)}</span></div>`).join("");
-}
-
 // ---------- Tenants ----------
 const prevStatus = {};
 function renderTenants() {
@@ -336,7 +320,7 @@ function renderFeed(newIds = new Set()) {
 // ---------- Wiring ----------
 function renderAll() {
   if (!snap) return;
-  renderKPIs(); renderJobs(); renderRetries(); renderTenants();
+  renderKPIs(); renderJobs(); renderTenants();
   $("live").classList.toggle("bad", !!snap.error);
   if (snap.error) $("liveText").textContent = "Restate unreachable"; else if ($("live").classList.contains("on")) $("liveText").textContent = "live";
 }
