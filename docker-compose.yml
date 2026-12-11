@@ -18,12 +18,13 @@ services:
     volumes:
       - ./internal/mockdata:/mockdata:ro   # a directory, so editor saves show up live
 
-  # Live, read-only view built from Restate's admin SQL API: http://localhost:8090
+  # Live, read-only view built from the objects' shared handlers, called
+  # through Restate's ingress (not the admin API): http://localhost:8090
   dashboard:
     build: .
     entrypoint: ["/dashboard"]
     environment:
-      RESTATE_ADMIN_URL: http://restate:9070
+      RESTATE_INGRESS_URL: http://restate:8080
     ports:
       - "8090:8090"
     depends_on:

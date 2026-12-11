@@ -3,6 +3,7 @@ package main
 import (
 	restate "github.com/restatedev/sdk-go"
 
+	"entity-count-verifier/internal/directory"
 	"entity-count-verifier/internal/opstore"
 	"entity-count-verifier/internal/remediation"
 )
@@ -24,12 +25,14 @@ type MonitorTenant struct{}
 // Start is driven by the tenant-created Kafka event.
 func (MonitorTenant) Start(ctx restate.ObjectContext) error {
 	restate.Set(ctx, "active", true)
+	directory.Register(ctx, "AddTenant", restate.Key(ctx))
 	return nil
 }
 
 // Stop is driven by the tenant-deleted Kafka event.
 func (MonitorTenant) Stop(ctx restate.ObjectContext) error {
 	restate.ClearAll(ctx)
+	directory.Register(ctx, "RemoveTenant", restate.Key(ctx))
 	return nil
 }
 
