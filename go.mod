@@ -4,7 +4,9 @@ go 1.25.0
 
 require (
 	github.com/restatedev/sdk-go v1.2.1
+	github.com/restatedev/sdk-go/x/protoc-gen-go-restate v0.26.0
 	github.com/robfig/cron/v3 v3.0.1
+	google.golang.org/protobuf v1.36.11
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -21,5 +23,4 @@ require (
 	go.opentelemetry.io/otel v1.44.0 // indirect
 	go.opentelemetry.io/otel/trace v1.44.0 // indirect
 	go.yaml.in/yaml/v4 v4.0.0-rc.2 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
 )

@@ -1,0 +1,145 @@
+// Restate services of the entity count verifier. Go code is generated into
+// ../api by generate.sh; every call and send between services, and from the
+// dashboard through ingress, goes through the generated typed clients.
+syntax = "proto3";
+
+package verifier;
+
+option go_package = "entity-count-verifier/api";
+
+import "dev/restate/sdk/go.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+// ---------------------------------------------------------------------------
+// CronJob: the Restate cron pattern (https://docs.restate.dev/guides/cron).
+// Keyed by job name, e.g. "count-user". Each run schedules the next one with a
+// delayed send to Execute.
+service CronJob {
+  option (dev.restate.sdk.go.service_type) = VIRTUAL_OBJECT;
+
+  // Creates the job, or returns it unchanged if it already exists.
+  rpc Initiate(JobRequest) returns (JobInfo);
+  // Fires the job's target, then schedules the next run.
+  rpc Execute(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // Cancels the pending run and deletes the job.
+  rpc Cancel(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // The job, or an empty JobInfo (no request) if there is none.
+  rpc GetInfo(google.protobuf.Empty) returns (JobInfo) {
+    option (dev.restate.sdk.go.handler_type) = SHARED;
+  }
+}
+
+message JobRequest {
+  string cron_expression = 1;
+  // What each run calls. A oneof of typed targets instead of service, key and
+  // handler names as strings: add a case here to schedule something new.
+  oneof target {
+    CountTargetJob count_target = 2;
+  }
+}
+
+// Calls CountTarget/<entity>/Count.
+message CountTargetJob {
+  string entity = 1;
+}
+
+message JobInfo {
+  JobRequest request = 1;
+  google.protobuf.Timestamp next_execution_time = 2;
+  string next_execution_id = 3;
+}
+
+// ---------------------------------------------------------------------------
+// CountTarget: keyed by entity type (user, role, account). One batched
+// warehouse count per run; being keyed per entity type means two counts for
+// the same type never overlap.
+service CountTarget {
+  option (dev.restate.sdk.go.service_type) = VIRTUAL_OBJECT;
+
+  // Counts every tenant in one query and sends each tenant its count.
+  rpc Count(google.protobuf.Empty) returns (google.protobuf.Empty);
+}
+
+// ---------------------------------------------------------------------------
+// MonitorTenant: keyed by tenant ID. Compares warehouse counts with the
+// operational store and acts on consecutive mismatches.
+service MonitorTenant {
+  option (dev.restate.sdk.go.service_type) = VIRTUAL_OBJECT;
+
+  // Driven by the tenant-created event.
+  rpc Start(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // Driven by the tenant-deleted event.
+  rpc Stop(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // A new warehouse count for one entity type of this tenant.
+  rpc TargetCountUpdated(TargetCount) returns (google.protobuf.Empty);
+  // Consecutive mismatches per entity type.
+  rpc Status(google.protobuf.Empty) returns (DriftStatus) {
+    option (dev.restate.sdk.go.handler_type) = SHARED;
+  }
+}
+
+message TargetCount {
+  string entity = 1;
+  int64 count = 2;
+}
+
+message DriftStatus {
+  // entity type -> consecutive mismatches; absent means in sync.
+  map<string, int32> consecutive = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Remediation: keyed by tenant. Mocks the reconciliation job queue and the
+// alert service.
+service Remediation {
+  option (dev.restate.sdk.go.service_type) = VIRTUAL_OBJECT;
+
+  rpc HandleDrift(Drift) returns (google.protobuf.Empty);
+  rpc HandleAlert(Drift) returns (google.protobuf.Empty);
+  // Reconciliations and alerts so far, per entity type.
+  rpc Counts(google.protobuf.Empty) returns (RemediationCounts) {
+    option (dev.restate.sdk.go.handler_type) = SHARED;
+  }
+}
+
+message Drift {
+  string entity = 1;
+  int64 warehouse = 2;
+  int64 operational = 3;
+  int32 consecutive = 4;
+}
+
+message RemediationCounts {
+  map<string, int32> drift = 1;
+  map<string, int32> alert = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Directory: one object (key "all") that records which tenants are monitored
+// and which cron jobs exist, so clients can find every object through ingress.
+// Each entry is its own state key, never one key holding a list.
+service Directory {
+  option (dev.restate.sdk.go.service_type) = VIRTUAL_OBJECT;
+
+  rpc AddTenant(TenantRef) returns (google.protobuf.Empty);
+  rpc RemoveTenant(TenantRef) returns (google.protobuf.Empty);
+  rpc AddJob(JobRef) returns (google.protobuf.Empty);
+  rpc RemoveJob(JobRef) returns (google.protobuf.Empty);
+  rpc List(google.protobuf.Empty) returns (Listing) {
+    option (dev.restate.sdk.go.handler_type) = SHARED;
+  }
+}
+
+message TenantRef {
+  string tenant = 1;
+}
+
+message JobRef {
+  string job = 1;
+}
+
+message Listing {
+  repeated string tenants = 1;
+  repeated string jobs = 2;
+}

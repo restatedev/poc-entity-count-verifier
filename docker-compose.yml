@@ -31,7 +31,8 @@ services:
       restate:
         condition: service_healthy
 
-  bootstrap:
+  # Operator step: register the deployment through the admin API.
+  register:
     image: curlimages/curl
     depends_on:
       restate:
@@ -39,5 +40,15 @@ services:
       service:
         condition: service_started
     volumes:
-      - ./bootstrap.sh:/bootstrap.sh:ro
-    entrypoint: ["sh", "/bootstrap.sh"]
+      - ./register.sh:/register.sh:ro
+    entrypoint: ["sh", "/register.sh"]
+
+  # Start tenants and cron jobs through ingress with the generated typed clients.
+  bootstrap:
+    build: .
+    entrypoint: ["/bootstrap"]
+    environment:
+      RESTATE_INGRESS_URL: http://restate:8080
+    depends_on:
+      register:
+        condition: service_completed_successfully

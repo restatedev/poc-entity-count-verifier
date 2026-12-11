@@ -1,7 +1,8 @@
 // Command dashboard is a read-only live view of the POC. Once a second it calls
-// the objects' read-only (shared) handlers through Restate's ingress, like any
-// other client would, diffs the result against the last snapshot to produce
-// events, and pushes both to the browser over SSE. It does not use the admin API.
+// the objects' read-only (shared) handlers through Restate's ingress with the
+// generated typed clients, like any other client would, diffs the result
+// against the last snapshot to produce events, and pushes both to the browser
+// over SSE. It does not use the admin API.
 // Open http://localhost:8090.
 package main
 
@@ -10,7 +11,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -20,17 +20,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/restatedev/sdk-go/ingress"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	"entity-count-verifier/api"
 	"entity-count-verifier/internal/directory"
-	"entity-count-verifier/internal/remediation"
-	"entity-count-verifier/internal/utils"
 )
 
 //go:embed index.html
 var page []byte
 
 var (
-	ingressURL = env("RESTATE_INGRESS_URL", "http://localhost:8080")
-	threshold  = 3 // must match driftThreshold in monitor_tenant.go
+	restateClient = ingress.NewClient(env("RESTATE_INGRESS_URL", "http://localhost:8080"))
+	threshold     = 3 // must match driftThreshold in monitor_tenant.go
 )
 
 type Cell struct {
@@ -193,39 +195,50 @@ func (d *dashboard) diff(prev, snap *Snapshot, emit func(kind, tenant, format st
 	}
 }
 
-// read builds a snapshot through Restate's ingress. Directory says which
-// tenants and cron jobs exist; then each object's shared read handler is called
-// in parallel. Shared handlers run alongside the objects' exclusive handlers, so
-// polling never holds up a count or a drift check.
+// read builds a snapshot through Restate's ingress with the generated typed
+// clients. Directory says which tenants and cron jobs exist; then each
+// object's shared read handler is called in parallel. Shared handlers run
+// alongside the objects' exclusive handlers, so polling never holds up a count
+// or a drift check.
 func read() (*Snapshot, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	none := &emptypb.Empty{}
 
-	var dir directory.Listing
-	if err := call(ctx, directory.Service, directory.Key, "List", &dir); err != nil {
+	dir, err := api.NewDirectoryIngressClient(restateClient, directory.Key).List().Request(ctx, none)
+	if err != nil {
 		return nil, err
 	}
 
-	jobs := make([]*utils.JobInfo, len(dir.Jobs))
-	drift := make([]map[string]int, len(dir.Tenants))
-	rem := make([]remediation.Counts, len(dir.Tenants))
+	jobs := make([]*api.JobInfo, len(dir.Jobs))
+	drift := make([]*api.DriftStatus, len(dir.Tenants))
+	rem := make([]*api.RemediationCounts, len(dir.Tenants))
 	var wg sync.WaitGroup
 	errs := make(chan error, len(dir.Jobs)+2*len(dir.Tenants))
-	get := func(service, key, handler string, out any) {
+	run := func(f func() error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := call(ctx, service, key, handler, out); err != nil {
+			if err := f(); err != nil {
 				errs <- err
 			}
 		}()
 	}
 	for i, j := range dir.Jobs {
-		get("CronJob", j, "GetInfo", &jobs[i])
+		run(func() (err error) {
+			jobs[i], err = api.NewCronJobIngressClient(restateClient, j).GetInfo().Request(ctx, none)
+			return
+		})
 	}
 	for i, t := range dir.Tenants {
-		get("MonitorTenant", t, "Status", &drift[i])
-		get("Remediation", t, "Counts", &rem[i])
+		run(func() (err error) {
+			drift[i], err = api.NewMonitorTenantIngressClient(restateClient, t).Status().Request(ctx, none)
+			return
+		})
+		run(func() (err error) {
+			rem[i], err = api.NewRemediationIngressClient(restateClient, t).Counts().Request(ctx, none)
+			return
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -235,23 +248,26 @@ func read() (*Snapshot, error) {
 
 	snap := &Snapshot{At: time.Now().UTC(), Tenants: map[string]map[string]Cell{}, Totals: map[string]int{}}
 	for i, j := range jobs {
-		if j == nil { // cancelled since Directory listed it
+		q := j.GetRequest()
+		if q == nil { // cancelled since Directory listed it
 			continue
 		}
-		q := j.Request
-		snap.Jobs = append(snap.Jobs, Job{Name: dir.Jobs[i], Cron: q.CronExpression,
-			Target: strings.Join([]string{q.Service, q.Key, q.Handler}, "/"), Next: j.NextExecutionTime})
-		if q.Key != "" {
-			snap.Entities = append(snap.Entities, q.Key)
+		job := Job{Name: dir.Jobs[i], Cron: q.CronExpression, Next: j.NextExecutionTime.AsTime()}
+		switch t := q.Target.(type) {
+		case *api.JobRequest_CountTarget:
+			job.Target = "CountTarget/" + t.CountTarget.Entity + "/Count"
+			snap.Entities = append(snap.Entities, t.CountTarget.Entity)
 		}
+		snap.Jobs = append(snap.Jobs, job)
 	}
 	slices.Sort(snap.Entities)
 
 	for i, t := range dir.Tenants {
 		cells := map[string]Cell{}
 		for _, e := range snap.Entities {
-			n := drift[i][e]
-			c := Cell{Status: status(n), Consecutive: n, Reconciles: rem[i].Drift[e], Alerts: rem[i].Alert[e]}
+			n := int(drift[i].GetConsecutive()[e])
+			c := Cell{Status: status(n), Consecutive: n,
+				Reconciles: int(rem[i].GetDrift()[e]), Alerts: int(rem[i].GetAlert()[e])}
 			cells[e] = c
 			snap.Totals[c.Status]++
 			snap.Totals["reconciles"] += c.Reconciles
@@ -273,28 +289,6 @@ func status(n int) string {
 	default:
 		return "alerted"
 	}
-}
-
-// call invokes a handler through Restate's ingress and decodes its JSON response.
-func call(ctx context.Context, service, key, handler string, out any) error {
-	url := fmt.Sprintf("%s/%s/%s/%s", ingressURL, service, key, handler)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s/%s/%s: %s: %s", service, key, handler, resp.Status, shorten(string(b), 200))
-	}
-	return json.Unmarshal(b, out)
 }
 
 // SSE: one buffered channel per browser; slow browsers drop messages.

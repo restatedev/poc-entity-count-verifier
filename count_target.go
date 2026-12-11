@@ -2,17 +2,21 @@ package main
 
 import (
 	restate "github.com/restatedev/sdk-go"
+	"google.golang.org/protobuf/types/known/emptypb"
 
+	"entity-count-verifier/api"
 	"entity-count-verifier/internal/warehouse"
 )
 
 // CountTarget is a Virtual Object keyed by entity type (user, role, account).
 // A CronJob calls Count on a schedule; being keyed per entity type means two
 // counts for the same type never overlap.
-type CountTarget struct{}
+type CountTarget struct {
+	api.UnimplementedCountTargetServer
+}
 
 // Count runs one batch count and pushes the per-tenant results to MonitorTenant.
-func (CountTarget) Count(ctx restate.ObjectContext) error {
+func (CountTarget) Count(ctx restate.ObjectContext, _ *emptypb.Empty) (*emptypb.Empty, error) {
 	entity := restate.Key(ctx)
 
 	// One batched query for every tenant. The result is journaled, so a retry
@@ -21,13 +25,13 @@ func (CountTarget) Count(ctx restate.ObjectContext) error {
 		return warehouse.CountByTenant(rc, entity)
 	}, restate.WithName("warehouse-count"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Fan out: one durable one-way send per tenant.
 	for _, c := range counts {
-		restate.ObjectSend(ctx, "MonitorTenant", c.Tenant, "TargetCountUpdated").
-			Send(TargetCount{Entity: entity, Count: c.Count})
+		api.NewMonitorTenantClient(ctx, c.Tenant).TargetCountUpdated().
+			Send(&api.TargetCount{Entity: entity, Count: c.Count})
 	}
-	return nil
+	return &emptypb.Empty{}, nil
 }

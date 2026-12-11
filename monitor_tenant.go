@@ -2,45 +2,43 @@ package main
 
 import (
 	restate "github.com/restatedev/sdk-go"
+	"google.golang.org/protobuf/types/known/emptypb"
 
+	"entity-count-verifier/api"
 	"entity-count-verifier/internal/directory"
 	"entity-count-verifier/internal/opstore"
-	"entity-count-verifier/internal/remediation"
 )
 
 // Consecutive mismatches before we queue a reconciliation; still drifting at
 // twice this, we alert.
 const driftThreshold = 3
 
-type TargetCount struct {
-	Entity string `json:"entity"`
-	Count  int64  `json:"count"`
-}
-
 // MonitorTenant is a Virtual Object keyed by tenant ID. It replaces the
 // long-running per-tenant Temporal workflow: state lives in Restate, and each
 // handler call is short, so there is no continue-as-new and no signal loop.
-type MonitorTenant struct{}
+type MonitorTenant struct {
+	api.UnimplementedMonitorTenantServer
+}
 
 // Start is driven by the tenant-created Kafka event.
-func (MonitorTenant) Start(ctx restate.ObjectContext) error {
+func (MonitorTenant) Start(ctx restate.ObjectContext, _ *emptypb.Empty) (*emptypb.Empty, error) {
 	restate.Set(ctx, "active", true)
-	directory.Register(ctx, "AddTenant", restate.Key(ctx))
-	return nil
+	directory.AddTenant(ctx, restate.Key(ctx))
+	return &emptypb.Empty{}, nil
 }
 
 // Stop is driven by the tenant-deleted Kafka event.
-func (MonitorTenant) Stop(ctx restate.ObjectContext) error {
+func (MonitorTenant) Stop(ctx restate.ObjectContext, _ *emptypb.Empty) (*emptypb.Empty, error) {
 	restate.ClearAll(ctx)
-	directory.Register(ctx, "RemoveTenant", restate.Key(ctx))
-	return nil
+	directory.RemoveTenant(ctx, restate.Key(ctx))
+	return &emptypb.Empty{}, nil
 }
 
 // TargetCountUpdated replaces the Temporal signal. Calls for one tenant are
 // delivered durably and processed one at a time.
-func (MonitorTenant) TargetCountUpdated(ctx restate.ObjectContext, target TargetCount) error {
+func (MonitorTenant) TargetCountUpdated(ctx restate.ObjectContext, target *api.TargetCount) (*emptypb.Empty, error) {
 	if active, err := restate.Get[bool](ctx, "active"); err != nil || !active {
-		return err
+		return &emptypb.Empty{}, err
 	}
 
 	tenant := restate.Key(ctx)
@@ -51,15 +49,15 @@ func (MonitorTenant) TargetCountUpdated(ctx restate.ObjectContext, target Target
 		return opstore.Count(rc, tenant, target.Entity)
 	}, restate.WithName("operational-count"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	drift, err := restate.Get[map[string]int](ctx, "drift")
+	drift, err := restate.Get[map[string]int32](ctx, "drift")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if drift == nil {
-		drift = map[string]int{}
+		drift = map[string]int32{}
 	}
 
 	if operational == target.Count {
@@ -72,21 +70,26 @@ func (MonitorTenant) TargetCountUpdated(ctx restate.ObjectContext, target Target
 
 	// Act on drift with durable one-way sends: Restate guarantees delivery, and
 	// this tenant doesn't wait for the reconciliation queue or the alert service.
-	event := remediation.Drift{Entity: target.Entity, Warehouse: target.Count,
+	event := &api.Drift{Entity: target.Entity, Warehouse: target.Count,
 		Operational: operational, Consecutive: drift[target.Entity]}
+	remediation := api.NewRemediationClient(ctx, tenant)
 	switch drift[target.Entity] {
 	case driftThreshold:
-		restate.ObjectSend(ctx, "Remediation", tenant, "HandleDrift").Send(event)
+		remediation.HandleDrift().Send(event)
 	case 2 * driftThreshold:
-		restate.ObjectSend(ctx, "Remediation", tenant, "HandleAlert").Send(event)
+		remediation.HandleAlert().Send(event)
 	}
 
 	restate.Set(ctx, "drift", drift)
-	return nil
+	return &emptypb.Empty{}, nil
 }
 
 // Status replaces the Temporal query. Shared handlers run concurrently with
 // the exclusive ones and can only read state.
-func (MonitorTenant) Status(ctx restate.ObjectSharedContext) (map[string]int, error) {
-	return restate.Get[map[string]int](ctx, "drift")
+func (MonitorTenant) Status(ctx restate.ObjectSharedContext, _ *emptypb.Empty) (*api.DriftStatus, error) {
+	drift, err := restate.Get[map[string]int32](ctx, "drift")
+	if err != nil {
+		return nil, err
+	}
+	return &api.DriftStatus{Consecutive: drift}, nil
 }

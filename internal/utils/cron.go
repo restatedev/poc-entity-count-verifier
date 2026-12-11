@@ -5,7 +5,10 @@ import (
 
 	restate "github.com/restatedev/sdk-go"
 	"github.com/robfig/cron/v3"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"entity-count-verifier/api"
 	"entity-count-verifier/internal/directory"
 )
 
@@ -13,32 +16,25 @@ import (
 // Object per job that schedules its own next run with a delayed send. This
 // replaces the Temporal Schedule. Jobs are keyed by a name we choose (e.g.
 // "count-user"), so the guide's UUID-generating CronJobInitiator isn't needed.
-
-type JobRequest struct {
-	CronExpression string `json:"cronExpression"`
-	Service        string `json:"service"`
-	Key            string `json:"key,omitempty"` // set when the target is a Virtual Object
-	Handler        string `json:"handler"`
-}
-
-type JobInfo struct {
-	Request           JobRequest `json:"request"`
-	NextExecutionTime time.Time  `json:"nextExecutionTime"`
-	NextExecutionID   string     `json:"nextExecutionId"`
-}
+//
+// The guide's job request names its target by service, key and handler
+// strings. Here the target is a typed oneof in api.JobRequest, dispatched
+// through the generated clients.
 
 const jobState = "job"
 
 // Accepts standard 5-field expressions, an optional leading seconds field, and @every/@hourly.
 var cronParser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 
-type CronJob struct{}
+type CronJob struct {
+	api.UnimplementedCronJobServer
+}
 
 // Initiate creates the job. Unlike the guide it returns the existing job
 // instead of failing, so bootstrap can run on every boot. It registers the job
 // with Directory either way, so readers can find it through ingress.
-func (CronJob) Initiate(ctx restate.ObjectContext, req JobRequest) (*JobInfo, error) {
-	job, err := restate.Get[*JobInfo](ctx, jobState)
+func (CronJob) Initiate(ctx restate.ObjectContext, req *api.JobRequest) (*api.JobInfo, error) {
+	job, err := getJob(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -49,47 +45,55 @@ func (CronJob) Initiate(ctx restate.ObjectContext, req JobRequest) (*JobInfo, er
 		}
 		job = created
 	}
-	directory.Register(ctx, "AddJob", restate.Key(ctx))
+	directory.AddJob(ctx, restate.Key(ctx))
 	return job, nil
 }
 
-// Execute fires the target handler, then schedules the next run.
-func (CronJob) Execute(ctx restate.ObjectContext) error {
-	job, err := restate.Get[*JobInfo](ctx, jobState)
+// Execute fires the target, then schedules the next run.
+func (CronJob) Execute(ctx restate.ObjectContext, _ *emptypb.Empty) (*emptypb.Empty, error) {
+	job, err := getJob(ctx)
 	if err != nil || job == nil {
-		return err
+		return &emptypb.Empty{}, err
 	}
 
-	req := job.Request
-	if req.Key != "" {
-		restate.ObjectSend(ctx, req.Service, req.Key, req.Handler).Send(restate.Void{})
-	} else {
-		restate.ServiceSend(ctx, req.Service, req.Handler).Send(restate.Void{})
+	switch t := job.Request.Target.(type) {
+	case *api.JobRequest_CountTarget:
+		api.NewCountTargetClient(ctx, t.CountTarget.Entity).Count().Send(&emptypb.Empty{})
+	default:
+		return nil, restate.TerminalErrorf("job has no target")
 	}
 
-	if _, err := scheduleNext(ctx, req); err != nil {
-		return err
+	if _, err := scheduleNext(ctx, job.Request); err != nil {
+		return nil, err
 	}
-	return nil
+	return &emptypb.Empty{}, nil
 }
 
 // Cancel stops the job by cancelling its pending delayed Execute.
-func (CronJob) Cancel(ctx restate.ObjectContext) error {
-	job, err := restate.Get[*JobInfo](ctx, jobState)
+func (CronJob) Cancel(ctx restate.ObjectContext, _ *emptypb.Empty) (*emptypb.Empty, error) {
+	job, err := getJob(ctx)
 	if err != nil || job == nil {
-		return err
+		return &emptypb.Empty{}, err
 	}
-	restate.CancelInvocation(ctx, job.NextExecutionID)
+	restate.CancelInvocation(ctx, job.NextExecutionId)
 	restate.ClearAll(ctx)
-	directory.Register(ctx, "RemoveJob", restate.Key(ctx))
-	return nil
+	directory.RemoveJob(ctx, restate.Key(ctx))
+	return &emptypb.Empty{}, nil
 }
 
-func (CronJob) GetInfo(ctx restate.ObjectSharedContext) (*JobInfo, error) {
-	return restate.Get[*JobInfo](ctx, jobState)
+// GetInfo returns the job, or an empty JobInfo (Request unset) if there is none.
+func (CronJob) GetInfo(ctx restate.ObjectSharedContext, _ *emptypb.Empty) (*api.JobInfo, error) {
+	job, err := getJob(ctx)
+	if err != nil || job == nil {
+		return &api.JobInfo{}, err
+	}
+	return job, nil
 }
 
-func scheduleNext(ctx restate.ObjectContext, req JobRequest) (*JobInfo, error) {
+func scheduleNext(ctx restate.ObjectContext, req *api.JobRequest) (*api.JobInfo, error) {
+	if req.GetTarget() == nil {
+		return nil, restate.TerminalErrorf("job request has no target")
+	}
 	schedule, err := cronParser.Parse(req.CronExpression)
 	if err != nil {
 		return nil, restate.TerminalErrorf("invalid cron expression: %v", err)
@@ -104,10 +108,14 @@ func scheduleNext(ctx restate.ObjectContext, req JobRequest) (*JobInfo, error) {
 	}
 
 	next := schedule.Next(now)
-	handle := restate.ObjectSend(ctx, "CronJob", restate.Key(ctx), "Execute").
-		Send(restate.Void{}, restate.WithDelay(next.Sub(now)))
+	handle := api.NewCronJobClient(ctx, restate.Key(ctx)).Execute().
+		Send(&emptypb.Empty{}, restate.WithDelay(next.Sub(now)))
 
-	job := &JobInfo{Request: req, NextExecutionTime: next, NextExecutionID: handle.GetInvocationId()}
-	restate.Set(ctx, jobState, job)
+	job := &api.JobInfo{Request: req, NextExecutionTime: timestamppb.New(next), NextExecutionId: handle.GetInvocationId()}
+	restate.Set(ctx, jobState, job, restate.WithProtoJSON)
 	return job, nil
+}
+
+func getJob(ctx restate.ObjectSharedContext) (*api.JobInfo, error) {
+	return restate.Get[*api.JobInfo](ctx, jobState, restate.WithProtoJSON)
 }

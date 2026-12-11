@@ -4,57 +4,52 @@ import (
 	"log/slog"
 
 	restate "github.com/restatedev/sdk-go"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	"entity-count-verifier/api"
 )
 
-type Drift struct {
-	Entity      string `json:"entity"`
-	Warehouse   int64  `json:"warehouse"`
-	Operational int64  `json:"operational"`
-	Consecutive int    `json:"consecutive"`
-}
-
-// Counts is entity -> number of events, per kind.
-type Counts struct {
-	Drift map[string]int `json:"drift"`
-	Alert map[string]int `json:"alert"`
-}
-
 // Remediation mocks the reconciliation job queue and the alert service. Keyed by tenant.
-type Remediation struct{}
+type Remediation struct {
+	api.UnimplementedRemediationServer
+}
 
-func (Remediation) HandleDrift(ctx restate.ObjectContext, d Drift) error {
+func (Remediation) HandleDrift(ctx restate.ObjectContext, d *api.Drift) (*emptypb.Empty, error) {
 	logFor(ctx, d).Warn("mock: reconciliation job queued")
-	return bump(ctx, "drift", d.Entity)
+	return &emptypb.Empty{}, bump(ctx, "drift", d.Entity)
 }
 
-func (Remediation) HandleAlert(ctx restate.ObjectContext, d Drift) error {
+func (Remediation) HandleAlert(ctx restate.ObjectContext, d *api.Drift) (*emptypb.Empty, error) {
 	logFor(ctx, d).Error("mock: alert sent to the alert service")
-	return bump(ctx, "alert", d.Entity)
+	return &emptypb.Empty{}, bump(ctx, "alert", d.Entity)
 }
 
-func (Remediation) Counts(ctx restate.ObjectSharedContext) (Counts, error) {
-	drift, err := restate.Get[map[string]int](ctx, "drift")
+func (Remediation) Counts(ctx restate.ObjectSharedContext, _ *emptypb.Empty) (*api.RemediationCounts, error) {
+	drift, err := restate.Get[map[string]int32](ctx, "drift")
 	if err != nil {
-		return Counts{}, err
+		return nil, err
 	}
-	alert, err := restate.Get[map[string]int](ctx, "alert")
-	return Counts{Drift: drift, Alert: alert}, err
+	alert, err := restate.Get[map[string]int32](ctx, "alert")
+	if err != nil {
+		return nil, err
+	}
+	return &api.RemediationCounts{Drift: drift, Alert: alert}, nil
 }
 
 func bump(ctx restate.ObjectContext, kind, entity string) error {
-	m, err := restate.Get[map[string]int](ctx, kind)
+	m, err := restate.Get[map[string]int32](ctx, kind)
 	if err != nil {
 		return err
 	}
 	if m == nil {
-		m = map[string]int{}
+		m = map[string]int32{}
 	}
 	m[entity]++
 	restate.Set(ctx, kind, m)
 	return nil
 }
 
-func logFor(ctx restate.ObjectContext, d Drift) *slog.Logger {
+func logFor(ctx restate.ObjectContext, d *api.Drift) *slog.Logger {
 	return ctx.Log().With("tenant", restate.Key(ctx), "entity", d.Entity,
 		"warehouse", d.Warehouse, "operational", d.Operational, "consecutive", d.Consecutive)
 }

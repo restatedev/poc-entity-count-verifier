@@ -14,52 +14,51 @@ import (
 	"strings"
 
 	restate "github.com/restatedev/sdk-go"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	"entity-count-verifier/api"
 )
 
-const (
-	// Service and Key name the one Directory object.
-	Service = "Directory"
-	Key     = "all"
+// Key is the one Directory object's key.
+const Key = "all"
 
+const (
 	tenantPrefix = "tenant/"
 	jobPrefix    = "job/"
 )
 
-type Listing struct {
-	Tenants []string `json:"tenants"`
-	Jobs    []string `json:"jobs"`
+type Directory struct {
+	api.UnimplementedDirectoryServer
 }
 
-type Directory struct{}
-
-func (Directory) AddTenant(ctx restate.ObjectContext, tenant string) error {
-	restate.Set(ctx, tenantPrefix+tenant, true)
-	return nil
+func (Directory) AddTenant(ctx restate.ObjectContext, req *api.TenantRef) (*emptypb.Empty, error) {
+	restate.Set(ctx, tenantPrefix+req.Tenant, true)
+	return &emptypb.Empty{}, nil
 }
 
-func (Directory) RemoveTenant(ctx restate.ObjectContext, tenant string) error {
-	restate.Clear(ctx, tenantPrefix+tenant)
-	return nil
+func (Directory) RemoveTenant(ctx restate.ObjectContext, req *api.TenantRef) (*emptypb.Empty, error) {
+	restate.Clear(ctx, tenantPrefix+req.Tenant)
+	return &emptypb.Empty{}, nil
 }
 
-func (Directory) AddJob(ctx restate.ObjectContext, job string) error {
-	restate.Set(ctx, jobPrefix+job, true)
-	return nil
+func (Directory) AddJob(ctx restate.ObjectContext, req *api.JobRef) (*emptypb.Empty, error) {
+	restate.Set(ctx, jobPrefix+req.Job, true)
+	return &emptypb.Empty{}, nil
 }
 
-func (Directory) RemoveJob(ctx restate.ObjectContext, job string) error {
-	restate.Clear(ctx, jobPrefix+job)
-	return nil
+func (Directory) RemoveJob(ctx restate.ObjectContext, req *api.JobRef) (*emptypb.Empty, error) {
+	restate.Clear(ctx, jobPrefix+req.Job)
+	return &emptypb.Empty{}, nil
 }
 
 // List is a shared handler, so it never waits behind registrations. It lists
 // the object's state keys and groups them by prefix.
-func (Directory) List(ctx restate.ObjectSharedContext) (Listing, error) {
+func (Directory) List(ctx restate.ObjectSharedContext, _ *emptypb.Empty) (*api.Listing, error) {
 	keys, err := restate.Keys(ctx)
 	if err != nil {
-		return Listing{}, err
+		return nil, err
 	}
-	out := Listing{Tenants: []string{}, Jobs: []string{}}
+	out := &api.Listing{}
 	for _, k := range keys {
 		if t, ok := strings.CutPrefix(k, tenantPrefix); ok {
 			out.Tenants = append(out.Tenants, t)
@@ -72,8 +71,21 @@ func (Directory) List(ctx restate.ObjectSharedContext) (Listing, error) {
 	return out, nil
 }
 
-// Register sends a durable one-way registration from another handler, e.g.
-// Register(ctx, "AddTenant", tenant). The caller doesn't wait for it.
-func Register(ctx restate.ObjectContext, handler, name string) {
-	restate.ObjectSend(ctx, Service, Key, handler).Send(name)
+// Registration helpers: durable one-way sends through the generated client.
+// The caller doesn't wait for them.
+
+func AddTenant(ctx restate.Context, tenant string) {
+	api.NewDirectoryClient(ctx, Key).AddTenant().Send(&api.TenantRef{Tenant: tenant})
+}
+
+func RemoveTenant(ctx restate.Context, tenant string) {
+	api.NewDirectoryClient(ctx, Key).RemoveTenant().Send(&api.TenantRef{Tenant: tenant})
+}
+
+func AddJob(ctx restate.Context, job string) {
+	api.NewDirectoryClient(ctx, Key).AddJob().Send(&api.JobRef{Job: job})
+}
+
+func RemoveJob(ctx restate.Context, job string) {
+	api.NewDirectoryClient(ctx, Key).RemoveJob().Send(&api.JobRef{Job: job})
 }
